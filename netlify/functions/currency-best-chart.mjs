@@ -444,10 +444,8 @@ export async function handleCurrencyChart(request, options = {}) {
   }
 }
 
-export const config = {
-  path: "/api/currency-best-chart",
-};
-
+// Routed by netlify.toml to /.netlify/functions/currency-best-chart.
+// A config.path would hide that default URL and make the redirect miss.
 export default async function currencyBestChart(request) {
   return handleCurrencyChart(request);
 }

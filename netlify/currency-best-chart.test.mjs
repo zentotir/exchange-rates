@@ -5,7 +5,7 @@ import {
   MEMORY_FRESH_MS,
   clearMemoryCache,
   handleCurrencyChart,
-} from "./currency-best-chart.mjs";
+} from "./functions/currency-best-chart.mjs";
 
 const CHART = [
   { date: "2026-12-18", value0: "3.01", value1: "3.02" },

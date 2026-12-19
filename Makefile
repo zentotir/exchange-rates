@@ -32,4 +32,4 @@ test:
 	flutter test
 
 functions-test:
-	node --test netlify/functions/currency-best-chart.test.mjs
+	node --test netlify/currency-best-chart.test.mjs
