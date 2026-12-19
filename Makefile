@@ -1,4 +1,4 @@
-.PHONY: get clean run run-chrome run-android apk appbundle web web-serve
+.PHONY: get clean run run-chrome run-android apk appbundle web web-serve test functions-test
 
 get:
 	flutter pub get
@@ -27,3 +27,9 @@ web:
 
 web-serve: web
 	python3 -m http.server 5500 --directory build/web
+
+test:
+	flutter test
+
+functions-test:
+	node --test netlify/functions/currency-best-chart.test.mjs
