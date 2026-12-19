@@ -1,5 +1,19 @@
+# Prebuilt Flutter web bundle. There is no build command: `build/web` is
+# committed and published as-is. The function below is plain ESM and does not
+# need an install step.
 [build]
   publish = "build/web"
+
+[functions]
+  directory = "netlify/functions"
+
+# Must stay above the SPA catch-all. Otherwise `/api/*` is rewritten to
+# index.html and the browser never reaches the function.
+[[redirects]]
+  from = "/api/currency-best-chart"
+  to = "/.netlify/functions/currency-best-chart"
+  status = 200
+  force = true
 
 [[redirects]]
   from = "/*"

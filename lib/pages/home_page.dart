@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 
 import 'package:exchange_rates/features/converter/data/currency_rates_service.dart';
 import 'package:exchange_rates/myfin_cities.dart';
@@ -216,6 +217,13 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
         cityId: _cityId,
       );
       final next = Map<String, BankCurrencyRate>.from(snapshot.ratesByCode);
+      if (snapshot.warnings.isNotEmpty) {
+        developer.log(
+          'Часть курсов не загрузилась: ${snapshot.warnings.join('; ')}',
+          name: 'HomePage',
+          level: 900,
+        );
+      }
 
       if (!mounted) return;
       setState(() {
@@ -228,10 +236,19 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
         }
         _isLoading = false;
       });
-    } catch (_) {
+    } catch (error, stackTrace) {
+      developer.log(
+        CurrencyRatesService.userFacingLoadError,
+        name: 'HomePage',
+        error: error,
+        stackTrace: stackTrace,
+        level: 1000,
+      );
       if (!mounted) return;
       setState(() {
-        _errorText = 'Не удалось загрузить курсы банков. Попробуй обновить.';
+        _errorText = error is CurrencyRatesException
+            ? error.message
+            : CurrencyRatesService.userFacingLoadError;
         _isLoading = false;
       });
     } finally {
