@@ -61,7 +61,14 @@ void main() {
   test(
     'web client keeps the Russian message and exposes proxy diagnostics',
     () async {
+      var calls = 0;
       final client = MockClient((request) async {
+        calls += 1;
+        expect(request.url.host, 'app.test');
+        expect(
+          request.headers.keys.map((key) => key.toLowerCase()),
+          isNot(contains('user-agent')),
+        );
         return http.Response(
           jsonEncode({
             'error': 'upstream_unavailable',
@@ -77,8 +84,8 @@ void main() {
         endpoint: Uri.parse('https://app.test/api/currency-best-chart'),
       );
 
-      expect(
-        () => service.fetchBankSnapshot(codes: const ['USD']),
+      await expectLater(
+        service.fetchBankSnapshot(codes: const ['USD']),
         throwsA(
           isA<CurrencyRatesException>()
               .having(
@@ -97,6 +104,7 @@ void main() {
               ),
         ),
       );
+      expect(calls, 1);
     },
   );
 
@@ -150,47 +158,100 @@ void main() {
     expect(snapshot.warnings, ['EUR: upstream status 503']);
   });
 
-  test(
-    'native client still calls myfin directly and reports HTTP failures',
-    () async {
-      final seen = <Uri>[];
-      final client = MockClient((request) async {
-        seen.add(request.url);
-        final id = request.url.queryParameters['currency_id'];
-        if (id == '1') {
-          return http.Response(jsonEncode(chart), 200);
-        }
-        if (id == '5') {
-          return http.Response(
-            '[{"date":"2026-12-19","value0":"32.0","value1":"33.0"}]',
-            200,
-          );
-        }
-        return http.Response('<html>blocked</html>', 503);
-      });
-      final service = CurrencyRatesService(client: client, isWeb: false);
-
-      final snapshot = await service.fetchBankSnapshot(
-        codes: const ['USD', 'EUR', 'RUB', 'BYN'],
+  test('native client loads one batch from the production proxy', () async {
+    final seen = <Uri>[];
+    final client = MockClient((request) async {
+      seen.add(request.url);
+      expect(
+        request.headers.keys.map((key) => key.toLowerCase()),
+        isNot(contains('user-agent')),
       );
+      return http.Response(
+        jsonEncode({
+          'charts': {'1': chart, '4': chart, '5': chart},
+          'errors': const <String, String>{},
+        }),
+        200,
+      );
+    });
+    final service = CurrencyRatesService(client: client, isWeb: false);
 
-      expect(seen.map((uri) => uri.host).toSet(), {'myfin.by'});
-      expect(seen.map((uri) => uri.path).toSet(), {
-        '/ajaxnew/currency-best-chart',
-      });
-      expect(seen.map((uri) => uri.queryParameters['currency_id']).toSet(), {
-        '1',
-        '4',
-        '5',
-      });
-      expect(snapshot.ratesByCode['USD']!.sell, 3.05);
-      expect(snapshot.ratesByCode['RUB']!.buy, 32);
-      expect(snapshot.ratesByCode['RUB']!.buyPerUnit, 0.32);
-      expect(snapshot.ratesByCode.containsKey('EUR'), isFalse);
-      expect(snapshot.warnings.single, contains('EUR: HTTP 503'));
-      expect(snapshot.warnings.single, contains('blocked'));
-    },
-  );
+    final snapshot = await service.fetchBankSnapshot(
+      codes: const ['USD', 'EUR', 'RUB', 'BYN'],
+    );
+
+    expect(seen, hasLength(1));
+    expect(seen.single.host, CurrencyRatesService.nativeProxy.host);
+    expect(seen.single.path, CurrencyRatesService.webPath);
+    expect(seen.single.queryParameters['currency_id'], '1,4,5');
+    expect(seen.single.toString(), isNot(contains('myfin.by')));
+    expect(snapshot.ratesByCode['USD']!.sell, 3.05);
+    expect(snapshot.ratesByCode['RUB']!.buyPerUnit, closeTo(0.0303, 1e-9));
+    expect(snapshot.warnings, isEmpty);
+  });
+
+  test('native client falls back to myfin when the proxy fails', () async {
+    final seen = <http.Request>[];
+    final client = MockClient((request) async {
+      seen.add(request);
+      if (request.url.host != 'myfin.by') {
+        return http.Response(
+          jsonEncode({
+            'error': 'upstream_unavailable',
+            'charts': const <String, dynamic>{},
+            'errors': {'1': 'Broken pipe'},
+          }),
+          502,
+        );
+      }
+      final id = request.url.queryParameters['currency_id'];
+      if (id == '1') {
+        return http.Response(jsonEncode(chart), 200);
+      }
+      if (id == '5') {
+        return http.Response(
+          '[{"date":"2026-12-19","value0":"32.0","value1":"33.0"}]',
+          200,
+        );
+      }
+      return http.Response('<html>blocked</html>', 503);
+    });
+    final service = CurrencyRatesService(client: client, isWeb: false);
+
+    final snapshot = await service.fetchBankSnapshot(
+      codes: const ['USD', 'EUR', 'RUB', 'BYN'],
+    );
+
+    final direct = seen
+        .where((request) => request.url.host == 'myfin.by')
+        .toList();
+    expect(direct, isNotEmpty);
+    expect(direct.map((request) => request.url.path).toSet(), {
+      '/ajaxnew/currency-best-chart',
+    });
+    expect(
+      direct
+          .map((request) => request.url.queryParameters['currency_id'])
+          .toSet(),
+      {'1', '4', '5'},
+    );
+    expect(
+      direct.every(
+        (request) => request.headers['user-agent']!.contains('Chrome'),
+      ),
+      isTrue,
+    );
+    expect(
+      direct.every((request) => request.headers['referer'] != null),
+      isTrue,
+    );
+    expect(snapshot.ratesByCode['USD']!.sell, 3.05);
+    expect(snapshot.ratesByCode['RUB']!.buy, 32);
+    expect(snapshot.ratesByCode['RUB']!.buyPerUnit, 0.32);
+    expect(snapshot.ratesByCode.containsKey('EUR'), isFalse);
+    expect(snapshot.warnings.single, contains('EUR: HTTP 503'));
+    expect(snapshot.warnings.single, contains('blocked'));
+  });
 
   test('native client throws diagnostics when every request fails', () async {
     final client = MockClient((request) async {
@@ -206,7 +267,10 @@ void main() {
           'toString',
           allOf(
             contains(CurrencyRatesService.userFacingLoadError),
+            contains('proxy:'),
+            contains('direct:'),
             contains('USD: invalid JSON'),
+            contains('myfin.by'),
           ),
         ),
       ),
