@@ -76,15 +76,38 @@ class CurrencyRatesService {
 
   static const webPath = '/api/currency-best-chart';
 
-  /// [client], [isWeb] и [endpoint] нужны тестам. В приложении достаточно
-  /// конструктора по умолчанию: веб ходит на same-origin прокси, остальные
-  /// платформы — напрямую в myfin.
+  /// Боевой хост [webPath]. У нативного приложения нет same-origin, поэтому
+  /// Android ходит на этот абсолютный URL.
+  static final Uri nativeProxy = Uri.parse(
+    'https://mobile-exchange-rates.netlify.app$webPath',
+  );
+
+  /// Заголовки прямого запроса к myfin. На dart:io нет CORS preflight.
+  /// С ними myfin отдаёт JSON, как и прокси.
+  static const directHeaders = <String, String>{
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'ru-BY,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer': 'https://myfin.by/currency/minsk',
+    'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  };
+
+  static const _directAttempts = 2;
+  static const _directConcurrency = 3;
+
+  /// [client], [isWeb] и [endpoint] нужны тестам. Без [client] каждый запрос
+  /// открывает своё соединение: общий `http.Client` на Android склеивал все
+  /// валюты в один HTTP/2-сеанс к myfin, SafeLine рвал его, и «Обновить»
+  /// повторял уже мёртвый сеанс.
+  ///
+  /// [endpoint] подменяет URL прокси. Прямой запасной запрос к myfin его
+  /// не использует.
   CurrencyRatesService({http.Client? client, bool? isWeb, Uri? endpoint})
-    : _client = client ?? http.Client(),
+    : _injectedClient = client,
       _isWeb = isWeb ?? kIsWeb,
       _endpoint = endpoint;
 
-  final http.Client _client;
+  final http.Client? _injectedClient;
   final bool _isWeb;
   final Uri? _endpoint;
 
@@ -106,15 +129,39 @@ class CurrencyRatesService {
     }
 
     if (_isWeb) {
+      // iPhone Safari остаётся на same-origin прокси. Из браузера к myfin
+      // не откатываемся: оттуда приходит пустая страница.
       return _fetchViaProxy(wanted, cityId);
     }
-    return _fetchDirect(wanted, cityId);
+
+    try {
+      return await _fetchViaProxy(
+        wanted,
+        cityId,
+        base: _endpoint ?? nativeProxy,
+        timeout: const Duration(seconds: 15),
+      );
+    } on CurrencyRatesException catch (proxyError) {
+      try {
+        return await _fetchDirect(wanted, cityId);
+      } on CurrencyRatesException catch (directError) {
+        throw CurrencyRatesException(
+          message: userFacingLoadError,
+          diagnostics: [
+            for (final line in proxyError.diagnostics) 'proxy: $line',
+            for (final line in directError.diagnostics) 'direct: $line',
+          ],
+        );
+      }
+    }
   }
 
   Future<CurrencyRatesSnapshot> _fetchViaProxy(
     List<String> wanted,
-    int cityId,
-  ) async {
+    int cityId, {
+    Uri? base,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
     final codeById = <int, String>{};
     final ids = <int>[];
     for (final code in wanted) {
@@ -125,7 +172,7 @@ class CurrencyRatesService {
     }
     ids.sort();
 
-    final endpoint = _endpoint ?? _sameOriginEndpoint();
+    final endpoint = base ?? _endpoint ?? _sameOriginEndpoint();
     final uri = endpoint.replace(
       queryParameters: {
         'currency_id': ids.join(','),
@@ -136,7 +183,9 @@ class CurrencyRatesService {
 
     final http.Response response;
     try {
-      response = await _client.get(uri).timeout(const Duration(seconds: 20));
+      // Без своих заголовков: на вебе они вызывают CORS preflight,
+      // а myfin не отдаёт Access-Control-Allow-Headers.
+      response = await _get(uri, timeout: timeout);
     } catch (error, stackTrace) {
       final detail = 'GET $uri failed: $error';
       _log(detail, error, stackTrace);
@@ -221,9 +270,10 @@ class CurrencyRatesService {
     List<String> wanted,
     int cityId,
   ) async {
-    final results = await Future.wait(
-      wanted.map((code) => _fetchOneDirect(code, cityId)),
-      eagerError: false,
+    final results = await _mapPool(
+      wanted,
+      _directConcurrency,
+      (code) => _fetchOneDirect(code, cityId),
     );
 
     final rates = _bynRates();
@@ -241,7 +291,7 @@ class CurrencyRatesService {
     }
 
     return _finish(
-      uri: _endpoint ?? directBase,
+      uri: directBase,
       rates: rates,
       latestDate: latestDate,
       warnings: warnings,
@@ -255,8 +305,7 @@ class CurrencyRatesService {
     final meta = kMyfinCurrencyMeta[code];
     if (meta == null) return (rate: null, problem: null);
 
-    final endpoint = _endpoint ?? directBase;
-    final uri = endpoint.replace(
+    final uri = directBase.replace(
       queryParameters: {
         'currency_id': '${meta.id}',
         'days': '7',
@@ -264,39 +313,94 @@ class CurrencyRatesService {
       },
     );
 
-    // Без кастомных заголовков: иначе браузер шлёт CORS preflight,
-    // а myfin не отдаёт Access-Control-Allow-Headers.
-    try {
-      final response = await _client
-          .get(uri)
-          .timeout(const Duration(seconds: 12));
-      if (response.statusCode != 200) {
-        final body = _snippet(response.body);
-        final detail = body.isEmpty
-            ? '$code: HTTP ${response.statusCode}'
-            : '$code: HTTP ${response.statusCode}: $body';
-        _log('GET $uri -> $detail');
-        return (rate: null, problem: detail);
-      }
-
-      final Object? decoded;
+    for (var attempt = 1; attempt <= _directAttempts; attempt++) {
+      final isLast = attempt == _directAttempts;
       try {
-        decoded = jsonDecode(response.body);
-      } catch (error) {
-        final detail = '$code: invalid JSON ($error)';
-        _log('GET $uri -> $detail');
-        return (rate: null, problem: detail);
+        final response = await _get(
+          uri,
+          headers: directHeaders,
+          timeout: const Duration(seconds: 8),
+        );
+        if (response.statusCode != 200) {
+          final body = _snippet(response.body);
+          final detail = body.isEmpty
+              ? '$code: HTTP ${response.statusCode}'
+              : '$code: HTTP ${response.statusCode}: $body';
+          if (isLast || !_isTransientStatus(response.statusCode)) {
+            _log('GET $uri -> $detail');
+            return (rate: null, problem: detail);
+          }
+          continue;
+        }
+
+        final Object? decoded;
+        try {
+          decoded = jsonDecode(response.body);
+        } catch (error) {
+          final detail = '$code: invalid JSON ($error)';
+          if (isLast) {
+            _log('GET $uri -> $detail');
+            return (rate: null, problem: detail);
+          }
+          continue;
+        }
+        final parsed = _readChart(code, decoded);
+        if (parsed.problem != null) {
+          _log('GET $uri -> ${parsed.problem}');
+        }
+        return parsed;
+      } catch (error, stackTrace) {
+        final detail = '$code: $error';
+        if (isLast) {
+          _log('GET $uri failed: $detail', error, stackTrace);
+          return (rate: null, problem: detail);
+        }
       }
-      final parsed = _readChart(code, decoded);
-      if (parsed.problem != null) {
-        _log('GET $uri -> ${parsed.problem}');
-      }
-      return parsed;
-    } catch (error, stackTrace) {
-      final detail = '$code: $error';
-      _log('GET $uri failed: $detail', error, stackTrace);
-      return (rate: null, problem: detail);
     }
+
+    return (rate: null, problem: '$code: direct request failed');
+  }
+
+  Future<http.Response> _get(
+    Uri uri, {
+    Map<String, String>? headers,
+    required Duration timeout,
+  }) {
+    final client = _injectedClient;
+    final pending = client != null
+        ? client.get(uri, headers: headers)
+        : http.get(uri, headers: headers);
+    return pending.timeout(timeout);
+  }
+
+  bool _isTransientStatus(int status) {
+    return status == 403 ||
+        status == 408 ||
+        status == 425 ||
+        status == 429 ||
+        status >= 500;
+  }
+
+  Future<List<R>> _mapPool<T, R>(
+    List<T> items,
+    int limit,
+    Future<R> Function(T item) action,
+  ) async {
+    if (items.isEmpty) return <R>[];
+    final results = List<R?>.filled(items.length, null);
+    var next = 0;
+    Future<void> worker() async {
+      while (true) {
+        if (next >= items.length) return;
+        final index = next;
+        next += 1;
+        results[index] = await action(items[index]);
+      }
+    }
+
+    final workers = limit < items.length ? limit : items.length;
+    await Future.wait([for (var i = 0; i < workers; i++) worker()]);
+    return [for (final result in results) result as R];
   }
 
   CurrencyRatesSnapshot _finish({
@@ -309,9 +413,10 @@ class CurrencyRatesService {
       _log('Partial bank rates from $uri: ${warnings.join('; ')}');
     }
     if (rates.length <= 1) {
-      final diagnostics = warnings.isEmpty
-          ? <String>['no bank rates were loaded from $uri']
-          : warnings;
+      final diagnostics = <String>[
+        'no bank rates were loaded from $uri',
+        ...warnings,
+      ];
       _log('Bank rates failed from $uri: ${diagnostics.join('; ')}');
       throw CurrencyRatesException(
         message: userFacingLoadError,
